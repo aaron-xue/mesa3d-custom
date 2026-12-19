@@ -1,0 +1,368 @@
+name: Build Mesa Turnip
+
+on:
+  schedule:
+    # Weekly on Wednesday 12:00 UTC.
+    - cron: '0 12 * * 3'
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Mesa ref to build (tag / branch / commit). Leave empty to use the latest stable release tag."
+        required: false
+        default: ""
+      publish:
+        description: "Publish the release. Leave false to create it as a GitHub DRAFT (assets attached, no tag created until you publish it)."
+        required: false
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# schedule + workflow_dispatch create a GitHub release (tag + draft/publish);
+# PR and push only build and upload an artifact. Release events serialize on
+# build-release so a weekly run and a manual run can't step on each other.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('build-pr-{0}', github.event.pull_request.number) || (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && 'build-release' || format('build-push-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      mesa_version: ${{ steps.mesa.outputs.version }}
+      release: ${{ steps.ver.outputs.release }}
+      publish: ${{ steps.ver.outputs.publish }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve Mesa ref and version
+        id: ver
+        env:
+          MESA_REF: ${{ inputs.mesa_ref }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${MESA_REF:-}" ]; then
+            mesa_ref="${MESA_REF}"
+            echo "Using provided mesa ref: ${mesa_ref}"
+          else
+            # Latest stable release tag, e.g. mesa-26.3.2. Anchored `$` keeps out
+            # -rc/-devel tags, and sort -V handles the numeric ordering.
+            mesa_ref=$(git ls-remote --tags https://gitlab.freedesktop.org/mesa/mesa.git \
+                         | grep -oE 'refs/tags/mesa-[0-9]+\.[0-9]+\.[0-9]+$' \
+                         | sed 's|refs/tags/||' | sort -V | tail -n1)
+            echo "Latest stable mesa tag: ${mesa_ref}"
+          fi
+          [ -n "${mesa_ref}" ] || { echo "::error::Could not resolve a mesa ref"; exit 1; }
+          echo "mesa_ref=${mesa_ref}" >> "$GITHUB_OUTPUT"
+
+          # Next tag name = turnip-<mesa version>. The version is only known for
+          # sure after cloning (VERSION file), so the exact tag is resolved in
+          # the "Record mesa version" step. Here we just decide release/publish.
+          case "${{ github.event_name }}" in
+            pull_request)
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              ;;
+            push)
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              ;;
+            schedule|workflow_dispatch)
+              publish="${{ github.event.inputs.publish }}"
+              if [ "${{ github.event_name }}" = "schedule" ]; then
+                publish="true"
+              fi
+              echo "release=true" >> "$GITHUB_OUTPUT"
+              if [ "${publish}" = "true" ]; then
+                echo "publish=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "publish=false" >> "$GITHUB_OUTPUT"
+                echo "Draft release: assets attached, no tag until published."
+              fi
+              ;;
+          esac
+
+      - name: Install host and cross build dependencies
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build zstd pkg-config python3 python3-pip \
+            flex bison ccache curl
+          # Mesa main requires a recent meson; Ubuntu apt only ships an older one.
+          sudo python3 -m pip install --quiet --break-system-packages "meson>=1.4" mako
+          meson --version
+
+          # aarch64-linux-gnu toolchain + the arm64 libraries freedreno/X11 needs.
+          sudo apt-get install -y --no-install-recommends \
+            crossbuild-essential-arm64 \
+            pkg-config-aarch64-linux-gnu \
+            libdrm-dev:arm64 \
+            libx11-dev:arm64 \
+            libx11-xcb-dev:arm64 \
+            libxcb-dri2-0-dev:arm64 \
+            libxcb-dri3-dev:arm64 \
+            libxcb-present-dev:arm64 \
+            libxcb-randr0-dev:arm64 \
+            libxcb-shm0-dev:arm64 \
+            libxcb-xfixes0-dev:arm64 \
+            libxcb-keysyms-dev:arm64 \
+            libxcb-sync-dev:arm64 \
+            libxshmfence-dev:arm64 \
+            libexpat1-dev:arm64 \
+            libpciaccess-dev:arm64 \
+            zlib1g-dev:arm64
+
+      - name: Clone Mesa
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ steps.ver.outputs.mesa_ref }}" \
+            https://gitlab.freedesktop.org/mesa/mesa.git mesa
+
+      - name: Apply brunodev85 patches
+        working-directory: mesa
+        run: |
+          python3 - <<'PY'
+          import re
+          import sys
+
+          def patch_exact(path, old, new, label):
+              with open(path, encoding="utf-8") as f:
+                  content = f.read()
+              n = content.count(old)
+              if n != 1:
+                  print(f"ERROR: anchor for '{label}' found {n} times (expected 1) in {path}")
+                  sys.exit(1)
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(content.replace(old, new, 1))
+              print(f"Applied: {label}")
+
+          # 1. meson version downgrade (upstream keeps bumping the floor, e.g.
+          #    1.4.0 in 26.x, 1.7.0 on main; brunodev85 pins it back to 1.3.0).
+          with open("meson.build", encoding="utf-8") as f:
+              content = f.read()
+          content, n = re.subn(r"meson_version : '>= [^']+'",
+                               "meson_version : '>= 1.3.0'", content)
+          if n != 1:
+              print(f"ERROR: meson_version anchor matched {n} times (expected 1)")
+              sys.exit(1)
+          with open("meson.build", "w", encoding="utf-8") as f:
+              f.write(content)
+          print("Applied: meson_version downgrade to >= 1.3.0")
+
+          # 2. turn off wrap fallbacks for libarchive / libxml2.
+          patch_exact("src/freedreno/meson.build",
+                      "dependency('libarchive', allow_fallback: true",
+                      "dependency('libarchive', allow_fallback: false",
+                      "libarchive allow_fallback=false")
+          patch_exact("src/freedreno/meson.build",
+                      "dependency('libxml-2.0', allow_fallback: true",
+                      "dependency('libxml-2.0', allow_fallback: false",
+                      "libxml-2.0 allow_fallback=false")
+
+          # 3. TU_OVERRIDE_HEAP_SIZE environment override in tu_get_system_heap_size.
+          with open("src/freedreno/vulkan/tu_device.cc", encoding="utf-8") as f:
+              lines = f.readlines()
+          idx = next(i for i, l in enumerate(lines)
+                     if l.strip() == "tu_get_system_heap_size(struct tu_physical_device *physical_device)")
+          assert lines[idx + 1].strip() == "{", f"unexpected line after signature: {lines[idx + 1]!r}"
+          assert lines[idx + 2].strip() == "uint64_t total_ram = 0;", f"unexpected line: {lines[idx + 2]!r}"
+          insert = [
+              "   uint64_t available_ram;\n",
+              "   const char* override_heap_size = getenv(\"TU_OVERRIDE_HEAP_SIZE\");\n",
+              "   if (override_heap_size) {\n",
+              "      available_ram = (uint64_t) strtol(override_heap_size, NULL, 10) << 20;\n",
+              "      return available_ram;\n",
+              "   }\n",
+              "\n",
+          ]
+          lines[idx + 2:idx + 2] = insert
+          with open("src/freedreno/vulkan/tu_device.cc", "w", encoding="utf-8") as f:
+              f.writelines(lines)
+          print("Applied: TU_OVERRIDE_HEAP_SIZE")
+
+          # 4. force 8x MSAA for linear R8G8B8A8_UNORM (a7xx compat).
+          with open("src/freedreno/vulkan/tu_formats.cc", encoding="utf-8") as f:
+              lines = f.readlines()
+          idx = next(i for i, l in enumerate(lines)
+                     if l.strip() == "sampleCounts |= VK_SAMPLE_COUNT_8_BIT;")
+          assert lines[idx + 1].rstrip("\n") == "   }", f"unexpected closing brace: {lines[idx + 1]!r}"
+          lines[idx + 1] = (
+              "   } else if (info->tiling == VK_IMAGE_TILING_LINEAR &&\n"
+              "              info->type == VK_IMAGE_TYPE_2D &&\n"
+              "              info->format == VK_FORMAT_R8G8B8A8_UNORM &&\n"
+              "              info->usage == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |\n"
+              "                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {\n"
+              "      sampleCounts = VK_SAMPLE_COUNT_8_BIT;\n"
+              "   }\n"
+          )
+          with open("src/freedreno/vulkan/tu_formats.cc", "w", encoding="utf-8") as f:
+              f.writelines(lines)
+          print("Applied: R8G8B8A8 linear 8x MSAA")
+          PY
+
+      - name: Generate cross file
+        run: |
+          set -euo pipefail
+          meson env2mfile --cross --debarch arm64 -o cross-file.txt
+          cat cross-file.txt
+
+      - name: Configure and build
+        run: |
+          set -euo pipefail
+          meson setup build mesa \
+            --cross-file cross-file.txt \
+            -Dstrip=true -Dcpp_rtti=false -Dgbm=disabled -Dopengl=false \
+            -Dllvm=disabled -Dshared-llvm=disabled -Dplatforms=x11 \
+            -Dgallium-drivers= -Dxmlconfig=disabled -Dvulkan-drivers=freedreno \
+            -Dmicrosoft-clc=disabled -Dlibunwind=disabled -Dvalgrind=disabled \
+            -Dfreedreno-kmds=kgsl,msm \
+            -Dprefix=/data/data/com.winlator/files/rootfs/usr \
+            -Dbuildtype=release
+          ninja -j "$(nproc)" -C build
+
+      - name: Record mesa version
+        id: mesa
+        run: |
+          set -euo pipefail
+          commit=$(git -C mesa rev-parse HEAD)
+          version=$(tr -d '[:space:]' < mesa/VERSION)
+          [ -n "$commit" ] || { echo "::error::empty mesa commit"; exit 1; }
+          [ -n "$version" ] || { echo "::error::empty mesa version"; exit 1; }
+          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Built from mesa ${commit} (${version})"
+
+      - name: Package Winlator tzst
+        run: |
+          set -euo pipefail
+          version="${{ steps.mesa.outputs.version }}"
+          so="build/src/freedreno/vulkan/libvulkan_freedreno.so"
+          icd="build/src/freedreno/vulkan/freedreno_icd.aarch64.json"
+
+          mkdir -p pkg/usr/lib pkg/usr/share/vulkan/icd.d
+
+          # Strip (meson -Dstrip only strips on install) and drop the .so under usr/lib.
+          aarch64-linux-gnu-strip -o pkg/usr/lib/libvulkan_freedreno.so "$so"
+
+          # Fix the ICD library_path: meson derives it from -Dprefix
+          # (/data/data/.../usr/lib), but Winlator relocates the .so to /lib and
+          # hardcodes /data/data/com.winlator/files/rootfs/lib/libvulkan_freedreno.so.
+          python3 - "$icd" <<'PY'
+          import json
+          import os
+          import sys
+
+          src = sys.argv[1]
+          dst = "pkg/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json"
+          with open(src, encoding="utf-8") as f:
+              data = json.load(f)
+          data["ICD"]["library_path"] = "/data/data/com.winlator/files/rootfs/lib/libvulkan_freedreno.so"
+          os.makedirs(os.path.dirname(dst), exist_ok=True)
+          with open(dst, "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=4, sort_keys=True, separators=(",", ": "))
+          PY
+
+          tar --zstd -cf "turnip-${version}.tzst" -C pkg usr
+          echo "=== package contents ==="
+          tar -tvf "turnip-${version}.tzst"
+
+      - name: Verify output files exist
+        run: |
+          ls -lh "turnip-${{ steps.mesa.outputs.version }}.tzst"
+
+      - name: Upload Winlator package
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnip-${{ steps.mesa.outputs.version }}
+          path: turnip-${{ steps.mesa.outputs.version }}.tzst
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ steps.mesa.outputs.version }}
+          path: |
+            cross-file.txt
+            build/meson-logs/meson-log.txt
+          if-no-files-found: warn
+          retention-days: 30
+
+  release:
+    needs: build
+    if: (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          VERSION: ${{ needs.build.outputs.mesa_version }}
+        run: |
+          set -euo pipefail
+          tag="turnip-${VERSION}"
+          # Publish is irreversible; refuse to release the same version twice.
+          if [ "${{ needs.build.outputs.publish }}" = "true" ]; then
+            if git ls-remote --tags "https://github.com/${{ github.repository }}.git" "refs/tags/${tag}" | grep -q .; then
+              echo "::error::Tag ${tag} already exists; refusing to release the same version twice."
+              exit 1
+            fi
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${tag}"
+
+      - name: Download Winlator package
+        uses: actions/download-artifact@v4
+        with:
+          name: turnip-${{ needs.build.outputs.mesa_version }}
+          path: .
+
+      - name: Clear any previous draft for this tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ids=$(gh api "repos/${REPO}/releases?per_page=100" \
+                  --jq ".[] | select(.draft==true and .tag_name==\"${TAG}\") | .id")
+          for id in $ids; do
+            echo "Deleting stale draft release $id for ${TAG}"
+            gh api -X DELETE "repos/${REPO}/releases/${id}"
+          done
+
+      - name: Create GitHub Release
+        # softprops/action-gh-release v2.0.8
+        uses: softprops/action-gh-release@c062e08bd532815e2082a85e87e3ef29c3e6d191
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: Turnip ${{ needs.build.outputs.mesa_version }}
+          draft: ${{ needs.build.outputs.publish != 'true' }}
+          files: |
+            turnip-${{ needs.build.outputs.mesa_version }}.tzst
+          fail_on_unmatched_files: true
+          make_latest: ${{ needs.build.outputs.publish == 'true' }}
+
+      - name: Report
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if [ "${{ needs.build.outputs.publish }}" = "true" ]; then
+            echo "Published ${TAG}."
+          else
+            echo "Draft ${TAG} created. Review it, then hit Publish to create the tag."
+          fi
