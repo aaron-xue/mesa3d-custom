@@ -105,9 +105,10 @@ jobs:
           meson --version
 
           # aarch64-linux-gnu toolchain + the arm64 libraries freedreno/X11 needs.
+          # The host `pkg-config` (pkgconf) is reused for cross deps by pointing
+          # PKG_CONFIG_LIBDIR at the multiarch dir in the cross file below.
           sudo apt-get install -y --no-install-recommends \
             crossbuild-essential-arm64 \
-            pkg-config-aarch64-linux-gnu \
             libdrm-dev:arm64 \
             libx11-dev:arm64 \
             libx11-xcb-dev:arm64 \
@@ -117,7 +118,6 @@ jobs:
             libxcb-randr0-dev:arm64 \
             libxcb-shm0-dev:arm64 \
             libxcb-xfixes0-dev:arm64 \
-            libxcb-keysyms-dev:arm64 \
             libxcb-sync-dev:arm64 \
             libxshmfence-dev:arm64 \
             libexpat1-dev:arm64 \
@@ -215,7 +215,23 @@ jobs:
       - name: Generate cross file
         run: |
           set -euo pipefail
-          meson env2mfile --cross --debarch arm64 -o cross-file.txt
+          cat > cross-file.txt <<'EOF'
+          [binaries]
+          c = 'aarch64-linux-gnu-gcc'
+          cpp = 'aarch64-linux-gnu-g++'
+          ar = 'aarch64-linux-gnu-ar'
+          strip = 'aarch64-linux-gnu-strip'
+          pkg-config = 'pkg-config'
+
+          [properties]
+          pkg_config_libdir = ['/usr/lib/aarch64-linux-gnu/pkgconfig']
+
+          [host_machine]
+          system = 'linux'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+          EOF
           cat cross-file.txt
 
       - name: Configure and build
