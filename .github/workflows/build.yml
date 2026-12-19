@@ -120,6 +120,9 @@ jobs:
             libxcb-xfixes0-dev:arm64 \
             libxcb-sync-dev:arm64 \
             libxshmfence-dev:arm64 \
+            libxrandr-dev:arm64 \
+            libxext-dev:arm64 \
+            libxrender-dev:arm64 \
             libexpat1-dev:arm64 \
             libpciaccess-dev:arm64 \
             zlib1g-dev:arm64 \
