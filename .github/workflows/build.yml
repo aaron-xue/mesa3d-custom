@@ -120,9 +120,6 @@ jobs:
             libxcb-xfixes0-dev:arm64 \
             libxcb-sync-dev:arm64 \
             libxshmfence-dev:arm64 \
-            libxrandr-dev:arm64 \
-            libxext-dev:arm64 \
-            libxrender-dev:arm64 \
             libexpat1-dev:arm64 \
             libpciaccess-dev:arm64 \
             zlib1g-dev:arm64 \
@@ -248,7 +245,8 @@ jobs:
             -Dllvm=disabled -Dshared-llvm=disabled -Dplatforms=x11 \
             -Dgallium-drivers= -Dxmlconfig=disabled -Dvulkan-drivers=freedreno \
             -Dmicrosoft-clc=disabled -Dlibunwind=disabled -Dvalgrind=disabled \
-            -Dfreedreno-kmds=kgsl,msm \
+            -Dfreedreno-kmds=kgsl \
+            -Dxlib-lease=disabled -Ddisplay-info=disabled \
             -Dprefix=/data/data/com.winlator/files/rootfs/usr \
             -Dbuildtype=release
           ninja -j "$(nproc)" -C build
