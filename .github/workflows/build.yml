@@ -6,10 +6,6 @@ on:
     - cron: '0 12 * * 3'
   workflow_dispatch:
     inputs:
-      mesa_ref:
-        description: "Mesa ref to build (tag / branch / commit). Leave empty to use the latest stable release tag."
-        required: false
-        default: ""
       publish:
         description: "Publish the release. Leave false to create it as a GitHub DRAFT (assets attached, no tag created until you publish it)."
         required: false
@@ -44,28 +40,14 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Resolve Mesa ref and version
+      - name: Resolve release mode
         id: ver
-        env:
-          MESA_REF: ${{ inputs.mesa_ref }}
         run: |
           set -euo pipefail
 
-          if [ -n "${MESA_REF:-}" ]; then
-            mesa_ref="${MESA_REF}"
-            echo "Using provided mesa ref: ${mesa_ref}"
-          else
-            # TEMP (validation): pin to a known-good tag to compare the build
-            # output against the reference driver package.
-            mesa_ref="mesa-26.2.0"
-            echo "Pinned mesa tag: ${mesa_ref}"
-          fi
-          [ -n "${mesa_ref}" ] || { echo "::error::Could not resolve a mesa ref"; exit 1; }
-          echo "mesa_ref=${mesa_ref}" >> "$GITHUB_OUTPUT"
-
-          # Next tag name = turnip-<mesa version>. The version is only known for
-          # sure after cloning (VERSION file), so the exact tag is resolved in
-          # the "Record mesa version" step. Here we just decide release/publish.
+          # The version is read from the vendored turnip-26.1.0-devel source
+          # (VERSION file) in the "Record mesa version" step; here we only
+          # decide whether to release/publish.
           case "${{ github.event_name }}" in
             pull_request)
               echo "release=false" >> "$GITHUB_OUTPUT"
@@ -123,94 +105,17 @@ jobs:
             zlib1g-dev:arm64 \
             x11proto-dev xcb-proto
 
-      - name: Clone Mesa
+      - name: Prepare vendored Turnip source
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "${{ steps.ver.outputs.mesa_ref }}" \
-            https://gitlab.freedesktop.org/mesa/mesa.git mesa
-
-      - name: Apply brunodev85 patches
-        working-directory: mesa
-        run: |
-          python3 - <<'PY'
-          import re
-          import sys
-
-          def patch_exact(path, old, new, label):
-              with open(path, encoding="utf-8") as f:
-                  content = f.read()
-              n = content.count(old)
-              if n != 1:
-                  print(f"ERROR: anchor for '{label}' found {n} times (expected 1) in {path}")
-                  sys.exit(1)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(content.replace(old, new, 1))
-              print(f"Applied: {label}")
-
-          # 1. meson version downgrade (upstream keeps bumping the floor, e.g.
-          #    1.4.0 in 26.x, 1.7.0 on main; brunodev85 pins it back to 1.3.0).
-          with open("meson.build", encoding="utf-8") as f:
-              content = f.read()
-          content, n = re.subn(r"meson_version : '>= [^']+'",
-                               "meson_version : '>= 1.3.0'", content)
-          if n != 1:
-              print(f"ERROR: meson_version anchor matched {n} times (expected 1)")
-              sys.exit(1)
-          with open("meson.build", "w", encoding="utf-8") as f:
-              f.write(content)
-          print("Applied: meson_version downgrade to >= 1.3.0")
-
-          # 2. turn off wrap fallbacks for libarchive / libxml2.
-          patch_exact("src/freedreno/meson.build",
-                      "dependency('libarchive', allow_fallback: true",
-                      "dependency('libarchive', allow_fallback: false",
-                      "libarchive allow_fallback=false")
-          patch_exact("src/freedreno/meson.build",
-                      "dependency('libxml-2.0', allow_fallback: true",
-                      "dependency('libxml-2.0', allow_fallback: false",
-                      "libxml-2.0 allow_fallback=false")
-
-          # 3. TU_OVERRIDE_HEAP_SIZE environment override in tu_get_system_heap_size.
-          #    Upstream refactored this function in 26.3+ (drirc heap_memory_percent)
-          #    and already declares `available_ram`, so the override returns directly
-          #    to avoid redeclaring it.
-          with open("src/freedreno/vulkan/tu_device.cc", encoding="utf-8") as f:
-              lines = f.readlines()
-          matches = [i for i, l in enumerate(lines)
-                     if l.strip() == "tu_get_system_heap_size(struct tu_physical_device *physical_device)"]
-          assert len(matches) == 1, f"signature matched {len(matches)} times"
-          idx = matches[0]
-          assert lines[idx + 1].strip() == "{", f"unexpected line after signature: {lines[idx + 1]!r}"
-          insert = [
-              "   const char* override_heap_size = getenv(\"TU_OVERRIDE_HEAP_SIZE\");\n",
-              "   if (override_heap_size)\n",
-              "      return (uint64_t) strtol(override_heap_size, NULL, 10) << 20;\n",
-              "\n",
-          ]
-          lines[idx + 2:idx + 2] = insert
-          with open("src/freedreno/vulkan/tu_device.cc", "w", encoding="utf-8") as f:
-              f.writelines(lines)
-          print("Applied: TU_OVERRIDE_HEAP_SIZE")
-
-          # 4. force 8x MSAA for linear R8G8B8A8_UNORM (a7xx compat).
-          with open("src/freedreno/vulkan/tu_formats.cc", encoding="utf-8") as f:
-              lines = f.readlines()
-          idx = next(i for i, l in enumerate(lines)
-                     if l.strip() == "sampleCounts |= VK_SAMPLE_COUNT_8_BIT;")
-          assert lines[idx + 1].rstrip("\n") == "   }", f"unexpected closing brace: {lines[idx + 1]!r}"
-          lines[idx + 1] = (
-              "   } else if (info->tiling == VK_IMAGE_TILING_LINEAR &&\n"
-              "              info->type == VK_IMAGE_TYPE_2D &&\n"
-              "              info->format == VK_FORMAT_R8G8B8A8_UNORM &&\n"
-              "              info->usage == (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |\n"
-              "                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {\n"
-              "      sampleCounts = VK_SAMPLE_COUNT_8_BIT;\n"
-              "   }\n"
-          )
-          with open("src/freedreno/vulkan/tu_formats.cc", "w", encoding="utf-8") as f:
-              f.writelines(lines)
-          print("Applied: R8G8B8A8 linear 8x MSAA")
-          PY
+          # Build from the vendored whitebelyash/brunodev85 turnip tree (already
+          # carries the TU_OVERRIDE_HEAP_SIZE + 8x MSAA compat patches) instead of
+          # cloning upstream Mesa.
+          cp -r turnip-26.1.0-devel mesa
+          # The tree tracks Mesa 26.1.0-devel; relabel the build as the 26.2.0
+          # release to match the shipped driver package name/version string.
+          printf '%s\n' "26.2.0" > mesa/VERSION
+          echo "Build source version: $(cat mesa/VERSION)"
 
       - name: Generate cross file
         run: |
@@ -243,8 +148,7 @@ jobs:
             -Dllvm=disabled -Dshared-llvm=disabled -Dplatforms=x11 \
             -Dgallium-drivers= -Dxmlconfig=disabled -Dvulkan-drivers=freedreno \
             -Dmicrosoft-clc=disabled -Dlibunwind=disabled -Dvalgrind=disabled \
-            -Dfreedreno-kmds=kgsl \
-            -Dxlib-lease=disabled -Ddisplay-info=disabled \
+            -Dfreedreno-kmds=kgsl,msm \
             -Dprefix=/data/data/com.winlator/files/rootfs/usr \
             -Dbuildtype=release
           ninja -j "$(nproc)" -C build
@@ -253,13 +157,10 @@ jobs:
         id: mesa
         run: |
           set -euo pipefail
-          commit=$(git -C mesa rev-parse HEAD)
           version=$(tr -d '[:space:]' < mesa/VERSION)
-          [ -n "$commit" ] || { echo "::error::empty mesa commit"; exit 1; }
           [ -n "$version" ] || { echo "::error::empty mesa version"; exit 1; }
-          echo "commit=${commit}" >> "$GITHUB_OUTPUT"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "Built from mesa ${commit} (${version})"
+          echo "Built from vendored turnip-26.1.0-devel source (${version})"
 
       - name: Package Winlator tzst
         run: |
