@@ -172,19 +172,20 @@ jobs:
                       "libxml-2.0 allow_fallback=false")
 
           # 3. TU_OVERRIDE_HEAP_SIZE environment override in tu_get_system_heap_size.
+          #    Upstream refactored this function in 26.3+ (drirc heap_memory_percent)
+          #    and already declares `available_ram`, so the override returns directly
+          #    to avoid redeclaring it.
           with open("src/freedreno/vulkan/tu_device.cc", encoding="utf-8") as f:
               lines = f.readlines()
-          idx = next(i for i, l in enumerate(lines)
-                     if l.strip() == "tu_get_system_heap_size(struct tu_physical_device *physical_device)")
+          matches = [i for i, l in enumerate(lines)
+                     if l.strip() == "tu_get_system_heap_size(struct tu_physical_device *physical_device)"]
+          assert len(matches) == 1, f"signature matched {len(matches)} times"
+          idx = matches[0]
           assert lines[idx + 1].strip() == "{", f"unexpected line after signature: {lines[idx + 1]!r}"
-          assert lines[idx + 2].strip() == "uint64_t total_ram = 0;", f"unexpected line: {lines[idx + 2]!r}"
           insert = [
-              "   uint64_t available_ram;\n",
               "   const char* override_heap_size = getenv(\"TU_OVERRIDE_HEAP_SIZE\");\n",
-              "   if (override_heap_size) {\n",
-              "      available_ram = (uint64_t) strtol(override_heap_size, NULL, 10) << 20;\n",
-              "      return available_ram;\n",
-              "   }\n",
+              "   if (override_heap_size)\n",
+              "      return (uint64_t) strtol(override_heap_size, NULL, 10) << 20;\n",
               "\n",
           ]
           lines[idx + 2:idx + 2] = insert
