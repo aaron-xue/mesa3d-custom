@@ -122,7 +122,8 @@ jobs:
             libxshmfence-dev:arm64 \
             libexpat1-dev:arm64 \
             libpciaccess-dev:arm64 \
-            zlib1g-dev:arm64
+            zlib1g-dev:arm64 \
+            x11proto-dev xcb-proto
 
       - name: Clone Mesa
         run: |
@@ -225,7 +226,7 @@ jobs:
           pkg-config = 'pkg-config'
 
           [properties]
-          pkg_config_libdir = ['/usr/lib/aarch64-linux-gnu/pkgconfig']
+          pkg_config_libdir = ['/usr/lib/aarch64-linux-gnu/pkgconfig', '/usr/share/pkgconfig']
 
           [host_machine]
           system = 'linux'
