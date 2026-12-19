@@ -55,12 +55,10 @@ jobs:
             mesa_ref="${MESA_REF}"
             echo "Using provided mesa ref: ${mesa_ref}"
           else
-            # Latest stable release tag, e.g. mesa-26.3.2. Anchored `$` keeps out
-            # -rc/-devel tags, and sort -V handles the numeric ordering.
-            mesa_ref=$(git ls-remote --tags https://gitlab.freedesktop.org/mesa/mesa.git \
-                         | grep -oE 'refs/tags/mesa-[0-9]+\.[0-9]+\.[0-9]+$' \
-                         | sed 's|refs/tags/||' | sort -V | tail -n1)
-            echo "Latest stable mesa tag: ${mesa_ref}"
+            # TEMP (validation): pin to a known-good tag to compare the build
+            # output against the reference driver package.
+            mesa_ref="mesa-26.2.0"
+            echo "Pinned mesa tag: ${mesa_ref}"
           fi
           [ -n "${mesa_ref}" ] || { echo "::error::Could not resolve a mesa ref"; exit 1; }
           echo "mesa_ref=${mesa_ref}" >> "$GITHUB_OUTPUT"
