@@ -25,10 +25,18 @@ concurrency:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    # Pin to Ubuntu 24.04 to lock the toolchain (GCC 13.3.0 + glibc 2.39 + the
+    # -dev packages at 24.04 versions), matching the reference driver build.
+    # Evidence: reference .so `.comment` = "GCC: (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0".
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions:
       contents: read
+    env:
+      # Reproducible builds: fix timestamps to the reference build time
+      # (2026-09-12 17:46:32 UTC). meson/ninja honor this for __DATE__/__TIME__,
+      # and tar uses it via --mtime in the package step.
+      SOURCE_DATE_EPOCH: '1789235192'
     outputs:
       mesa_version: ${{ steps.mesa.outputs.version }}
       release: ${{ steps.ver.outputs.release }}
@@ -80,13 +88,16 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             ninja-build zstd pkg-config python3 python3-pip \
             flex bison ccache curl glslang-tools
-          # Mesa main requires a recent meson; Ubuntu apt only ships an older one.
-          sudo python3 -m pip install --quiet --break-system-packages "meson>=1.4" mako
+          # Pin meson/mako for reproducible builds: a floating ">=" changes the
+          # generated ninja commands on every run. Validate against the reference
+          # build's meson-log.txt if byte-for-byte parity is required.
+          sudo python3 -m pip install --quiet --break-system-packages "meson==1.5.2" "mako==1.3.5"
           meson --version
 
           # aarch64-linux-gnu toolchain + the arm64 libraries freedreno/X11 needs.
           # The host `pkg-config` (pkgconf) is reused for cross deps by pointing
           # PKG_CONFIG_LIBDIR at the multiarch dir in the cross file below.
+          # (Package versions are pinned implicitly by the ubuntu-24.04 runner.)
           sudo apt-get install -y --no-install-recommends \
             crossbuild-essential-arm64 \
             libdrm-dev:arm64 \
@@ -259,9 +270,17 @@ jobs:
               json.dump(data, f, indent=4, sort_keys=True, separators=(",", ": "))
           PY
 
-          tar --zstd -cf "turnip-${version}.tzst" -C pkg usr
+          tar --zstd -cf "turnip-${version}.tzst" -C pkg usr \
+            --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner
           echo "=== package contents ==="
           tar -tvf "turnip-${version}.tzst"
+
+      - name: Record build-id fingerprint
+        run: |
+          set -euo pipefail
+          # Reference driver build-id: 3ba68bba6c1b4cceb586e9c48d7ef5b9e8951bc6.
+          # A match here means toolchain + source + flags are byte-identical.
+          aarch64-linux-gnu-readelf -n pkg/usr/lib/libvulkan_freedreno.so | grep -i "build id"
 
       - name: Verify output files exist
         run: |
