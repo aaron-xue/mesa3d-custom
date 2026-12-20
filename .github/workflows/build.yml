@@ -84,13 +84,21 @@ jobs:
         run: |
           set -euo pipefail
           sudo dpkg --add-architecture arm64
-          # The ubuntu-24.04 runner's security.ubuntu.com source returns 404 for
-          # arm64 indexes (noble, -updates, -backports, -security). archive.ubuntu.com
-          # mirrors every pocket for arm64, so point the security source there.
-          # Rewrite every apt source file (deb822 .sources and legacy .list): the
-          # offending entry can live in /etc/apt/sources.list, not just ubuntu.sources.
-          sudo find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) -print0 \
-            | sudo xargs -0 -r sed -i -e 's|security\.ubuntu\.com|archive.ubuntu.com|g'
+          # arm64 binary indexes are NOT on archive.ubuntu.com / security.ubuntu.com
+          # (those serve amd64/i386 only and return 404 for dists/noble/*/binary-arm64).
+          # Ubuntu ships arm64 on ports.ubuntu.com, so rewrite the apt sources with
+          # explicit per-architecture entries instead of patching hostnames.
+          sudo rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
+          sudo tee /etc/apt/sources.list > /dev/null <<'EOF'
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu/ noble main universe restricted multiverse
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu/ noble-updates main universe restricted multiverse
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu/ noble-backports main universe restricted multiverse
+          deb [arch=amd64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://security.ubuntu.com/ubuntu/ noble-security main universe restricted multiverse
+          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports/ noble main universe restricted multiverse
+          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports/ noble-updates main universe restricted multiverse
+          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports/ noble-backports main universe restricted multiverse
+          deb [arch=arm64 signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://ports.ubuntu.com/ubuntu-ports/ noble-security main universe restricted multiverse
+          EOF
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             ninja-build zstd pkg-config python3 python3-pip \
