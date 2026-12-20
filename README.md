@@ -10,7 +10,7 @@ Build Mesa Turnip
 Navigate to the source folder and run the following commands:
 
 ```
-$ meson build -Dstrip=true -Dcpp_rtti=false -Dgbm=disabled -Dopengl=false -Dllvm=disabled -Dshared-llvm=disabled -Dplatforms=x11 -Dgallium-drivers= -Dxmlconfig=disabled  -Dvulkan-drivers=freedreno -Dmicrosoft-clc=disabled -Dlibunwind=disabled -Dvalgrind=disabled -Dfreedreno-kmds=kgsl,msm -Dprefix=/data/data/com.winlator/files/rootfs/usr -Dbuildtype=release
+$ meson build -Dstrip=true -Dcpp_rtti=false -Dgbm=disabled -Dopengl=false -Dllvm=disabled -Dshared-llvm=disabled -Dplatforms=x11 -Dgallium-drivers= -Dxmlconfig=disabled  -Dvulkan-drivers=freedreno -Dmicrosoft-clc=disabled -Dlibunwind=disabled -Dvalgrind=disabled -Dfreedreno-kmds=kgsl -Dxlib-lease=disabled -Ddisplay-info=disabled -Dprefix=/data/data/com.winlator/files/rootfs/usr -Dbuildtype=release
 $ ninja -j8 -C build
 ```
 
