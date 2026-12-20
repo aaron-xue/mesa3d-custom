@@ -87,8 +87,10 @@ jobs:
           # The ubuntu-24.04 runner's security.ubuntu.com source returns 404 for
           # arm64 indexes (noble, -updates, -backports, -security). archive.ubuntu.com
           # mirrors every pocket for arm64, so point the security source there.
-          sudo sed -i -e 's|security\.ubuntu\.com|archive.ubuntu.com|g' \
-            /etc/apt/sources.list.d/ubuntu.sources
+          # Rewrite every apt source file (deb822 .sources and legacy .list): the
+          # offending entry can live in /etc/apt/sources.list, not just ubuntu.sources.
+          sudo find /etc/apt -type f \( -name '*.list' -o -name '*.sources' \) -print0 \
+            | sudo xargs -0 -r sed -i -e 's|security\.ubuntu\.com|archive.ubuntu.com|g'
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             ninja-build zstd pkg-config python3 python3-pip \
