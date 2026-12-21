@@ -95,16 +95,14 @@ VK_ANDROID = "src/vulkan/runtime/vk_android.c"
 VK_PHYS_DEV_H = "src/vulkan/runtime/vk_physical_device.h"
 TU_DEVICE = "src/freedreno/vulkan/tu_device.cc"
 
-ANCHOR_AHB = """   ahb_usage =
+ANCHOR_AHB = """   ahb_usage_props =
       vk_find_struct(props->pNext, ANDROID_HARDWARE_BUFFER_USAGE_ANDROID);
-   if (ahb_usage) {
-      ahb_usage->androidHardwareBufferUsage =
-         vk_image_usage_to_ahb_usage(info->flags, info->usage);
-   }"""
+   if (ahb_usage_props)
+      ahb_usage_props->androidHardwareBufferUsage = ahb_usage;"""
 
-NEW_AHB = """   ahb_usage =
+NEW_AHB = """   ahb_usage_props =
       vk_find_struct(props->pNext, ANDROID_HARDWARE_BUFFER_USAGE_ANDROID);
-   if (ahb_usage) {
+   if (ahb_usage_props) {
       /* WN-Turnip: reaching here means the caller chained
        * VkAndroidHardwareBufferUsageANDROID on the output, i.e. it is asking
        * what to ALLOCATE with - the Android loader sizing up a swapchain
@@ -114,14 +112,13 @@ NEW_AHB = """   ahb_usage =
        * Skipped when CPU access is implied: gralloc cannot hand back a
        * CPU-mappable compressed buffer.
        */
-      uint64_t wn_ahb_usage =
-         vk_image_usage_to_ahb_usage(info->flags, info->usage);
+      uint64_t wn_ahb_usage = ahb_usage;
 
       if (!(wn_ahb_usage & (AHARDWAREBUFFER_USAGE_CPU_READ_MASK |
                             AHARDWAREBUFFER_USAGE_CPU_WRITE_MASK)))
          wn_ahb_usage |= pdevice->ahb_vendor_usage_compressed;
 
-      ahb_usage->androidHardwareBufferUsage = wn_ahb_usage;
+      ahb_usage_props->androidHardwareBufferUsage = wn_ahb_usage;
    }"""
 
 ANCHOR_PDEV = """   const struct vk_pipeline_cache_object_ops *const *pipeline_cache_import_ops;
